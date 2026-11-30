@@ -1,7 +1,7 @@
 /// <reference types="@songloft/plugin-sdk" />
 import { jsonResponse, createRouter, parseQuery } from '@songloft/plugin-sdk';
 import type { HTTPRequest, HTTPResponse } from '@songloft/plugin-sdk';
-import { setupWebDAVRoutes, searchWebDavSongs } from './webdav';
+import { setupWebDAVRoutes, searchWebDavSongs, sortDavSongs, loadWebDavLib, parseRequestBody } from './webdav';
 import { searchLxMusicSongs } from './lxmusic';
 import { searchMusicFreeSongs, searchMusicFreePlaylists } from './musicfree';
 import { searchExpertSongs } from './expert';
@@ -17,22 +17,19 @@ let cachedQaConfig: any = null;
 const qaRequestSeq = new Map<string, number>();
 
 // 🗨️ 最近一条小爱原生回答（按设备分片）：既作大模型的参考上下文，也用于判定「小爱答没答上来」。
-//    真机实测：它与 query 在同一条 ws 推送里一并到达，所以命中口令时通常已经拿得到。
-//    ⚠️ 必须带时间戳：不带的话，上一轮的回答会一直留在表里，被当成这一轮的回答来判定
-//    （补位模式下会因此误判「小爱答上来了」而永远不接管）。
 const lastNativeAnswer = new Map<string, { text: string; at: number }>();
 const NATIVE_ANSWER_TTL_MS = 8000;
 
 function setNativeAnswer(scope: string, text: any) {
     const t = String(text == null ? '' : text).trim();
-    if (!t) { lastNativeAnswer.delete(scope); return; } // 这一轮没抓到就清空，绝不留下上一轮的
+    if (!t) { lastNativeAnswer.delete(scope); return; }
     lastNativeAnswer.set(scope, { text: t, at: Date.now() });
 }
 
 function getNativeAnswer(scope: string): string {
     const hit = lastNativeAnswer.get(scope);
     if (!hit) return '';
-    if (Date.now() - hit.at > NATIVE_ANSWER_TTL_MS) return ''; // 过期的上一轮回答，不能拿来判定
+    if (Date.now() - hit.at > NATIVE_ANSWER_TTL_MS) return '';
     return hit.text;
 }
 
@@ -43,8 +40,6 @@ const DEF_SHUFFLE = ['随机', '乱序'];
 const DEF_PREFIX = ['前', '截取'];
 const DEF_SUFFIX = ['首', '首歌'];
 const DEF_LIMIT = 500;
-const DEF_ENABLE_SHUFFLE = true;
-const DEF_ENABLE_LIMIT = true;
 
 let cachedGlobalSettings: any = {
     targetPlaylist: 'iWebPlayer推送',
@@ -62,7 +57,6 @@ let cachedGlobalSettings: any = {
 const hitSoundTimers = new Map<string, any>();
 const failedSoundTimers = new Map<string, any>();
 
-// 取消指定设备的所有运行定时器
 function cancelAllTimers(accountId: string, deviceId: string) {
     const key = `${accountId}_${deviceId}`;
     if (hitSoundTimers.has(key)) {
@@ -73,8 +67,6 @@ function cancelAllTimers(accountId: string, deviceId: string) {
         clearTimeout(failedSoundTimers.get(key));
         failedSoundTimers.delete(key);
     }
-    // ⚠️ 打断窗口也必须一起收手：否则用户刚问完天气、紧接着点一首歌，
-    //    窗口还没跑完就会把音乐播放一遍遍掐掉。
     cancelStopBurst(key);
 }
 
@@ -128,7 +120,6 @@ async function updateServerHostCache() {
     } catch (e) {}
 }
 
-// 🌟 独立封装的 IP 刷新守护进程
 function startServerHostDaemon() {
     setTimeout(() => {
         updateServerHostCache().catch(() => {});
@@ -146,10 +137,8 @@ function setupCommSyncListeners() {
     songloft.comm.onMessage("sync_webdav_data", async (payload: any, from: string) => {
         if (from !== TWIN_PLUGIN_ID) return;
         try {
-            // 处理 iWebPlayer 发来的删除指令
             if (payload.type === 'delete' && payload.key) {
-                const key = payload.key;
-                await songloft.storage.delete(key);
+                await songloft.storage.delete(payload.key);
                 return;
             }
 
@@ -158,8 +147,7 @@ function setupCommSyncListeners() {
                 if (localKey === 'iwebplayer.webdav') localKey = 'webdav_config';
                 await safeStorageSet(localKey, payload.value);
                 if (localKey === 'xiaoai_dav_configs' || localKey === 'xiaoai_lx_configs') rebuildVoiceRoutes();
-            }
-            else if (payload.type === 'library' && payload.davId) {
+            } else if (payload.type === 'library' && payload.davId) {
                 await safeStorageSet(`webdav_lib_${payload.davId}`, typeof payload.library === 'string' ? payload.library : JSON.stringify(payload.library));
             }
         } catch (e) {}
@@ -167,13 +155,6 @@ function setupCommSyncListeners() {
 }
 
 // 🛑 下发小爱音箱停止播放指令
-// ------------------------------------------------------------------
-// 两个端点语义不同，都要打：
-//   /miot/mina/stop   —— 官方 miot 插件的打断动作走的就是这条（minaService.stopPlay，
-//                        打断的是「小爱的语音播报」）；
-//   /miot/player/stop —— 音乐播放器的停止（我们此前只打了这条）。
-// 真机上哪个端点能压住小爱的原生应答无法离线确定，索性两个并打，
-// 任一返回 2xx 即视为打断成功（另一个失败不算整体失败，避免误报）。
 async function stopMiotPlayer(accountId: string, deviceId: string, opts?: { quiet?: boolean }): Promise<boolean> {
     const quiet = !!(opts && opts.quiet);
 
@@ -220,7 +201,6 @@ async function stopMiotPlayer(accountId: string, deviceId: string, opts?: { quie
     }
 }
 
-/** 取整并夹在 [min, max] 内，非法值回落到 def */
 function clampInt(v: any, min: number, max: number, def: number): number {
     const n = Math.round(Number(v));
     if (!isFinite(n)) return def;
@@ -229,27 +209,14 @@ function clampInt(v: any, min: number, max: number, def: number): number {
 
 // ==========================================
 // 🔇 连续打断窗口（stop burst）
-// ------------------------------------------------------------------
-// 为什么单发一次不够：
-//   小爱原生回答与 query 在**同一条 ws 推送**里一并到达（真机实测），
-//   但设备**何时起播**对我们不可见 —— 可能在我们拿到文本帧之前就已开念，
-//   也可能还要再等 1~2 秒才起播。单发 stop 若正好落在「还没起播」的空档上，
-//   就是一次空转；设备随后照常把原生回答念完，我们的 TTS 再跟上，
-//   用户听到的就是「先说一遍小爱的、再说一遍模型的」。
-// 做法：
-//   命中口令后立刻打一发，之后每 intervalMs 补一发，直到大模型结果就绪才收手。
-//   起播时机无论落在窗口内哪一点，都会被窗口里的下一次 stop 打掉。
 // ==========================================
 interface StopBurst {
-    /** 已下发的停止次数 */
     count: number;
-    /** 收手（不会再补发） */
     stop: () => void;
 }
 
 const stopBursts = new Map<string, StopBurst>();
 
-/** 收掉指定设备的打断窗口（若有）。新交互开始时调用，防止误伤后续播放。 */
 function cancelStopBurst(scope: string) {
     const b = stopBursts.get(scope);
     if (b) {
@@ -273,29 +240,25 @@ function startStopBurst(accountId: string, deviceId: string, scope: string, mySe
 
     const tick = async () => {
         if (stopped) return;
-        // 期间用户又提了新问题 → 本窗口作废
         if (qaRequestSeq.get(scope) !== mySeq) { stopped = true; return; }
 
         burst.count++;
         const tickStart = Date.now();
-        await stopMiotPlayer(accountId, deviceId, { quiet: burst.count > 1 }); // 只让第一发打日志
+        await stopMiotPlayer(accountId, deviceId, { quiet: burst.count > 1 });
 
         if (stopped) return;
         if (Date.now() - t0 >= maxMs) { stopped = true; return; }
 
-        // 扣掉本次下发本身的往返耗时（真机约 130ms），让「间隔」是两发之间的真实时间，
-        // 而不是「间隔 + 往返」。若单次耗时比间隔还长，就退化为「不重叠地连打」，不会堆积请求。
         const cost = Date.now() - tickStart;
         timer = setTimeout(tick, Math.max(0, intervalMs - cost));
     };
 
-    tick(); // 第一发立即出去
+    tick();
     return burst;
 }
 
 // ⚠️ 播放失败提示音 (SongLoft_failed.3a76aaad.mp3) 并挂载 5 秒自动关停
 async function playFailedSound(accountId: string, deviceId: string) {
-    // 🔇 开关关闭时静默处理（不动定时器，避免打断正在播放的提示音收尾）
     if (cachedGlobalSettings.failedSound === 'off') {
         pushDebugLog(`🔇 失败提示音已关闭，本次静默处理`);
         return;
@@ -345,7 +308,8 @@ async function speakExpertReply(text: string, accountId: string, deviceId: strin
 }
 
 // ⚙️ 预热全局设置缓存
-async function updateGlobalSettingsCache() {    try {
+async function updateGlobalSettingsCache() {
+    try {
         const raw = await songloft.storage.get('xiaoai_global_settings');
         if (raw) {
             const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -360,6 +324,19 @@ function getTargetPlaylistName(): string {
     return cachedGlobalSettings.targetPlaylist || 'iWebPlayer推送';
 }
 
+// 🌟 统一洗牌与数量截断助手（各播放引擎分支共用）
+function applyShuffleAndLimit(songs: any[], doShuffle: boolean, parsedLimit?: number): any[] {
+    const effectiveLimit = (parsedLimit && parsedLimit > 0) ? parsedLimit : (cachedGlobalSettings.defaultLimit || DEF_LIMIT);
+    let result = doShuffle && songs.length > 1 ? songs.slice().sort(() => Math.random() - 0.5) : songs;
+    if (doShuffle && songs.length > 1) pushDebugLog(`🎲 已开启随机播放，打乱 ${songs.length} 首歌曲顺序`);
+
+    if (result.length > effectiveLimit) {
+        pushDebugLog(`✂️ 触发数量限制: 已截取前 ${effectiveLimit} 首歌曲`);
+        result = result.slice(0, effectiveLimit);
+    }
+    return result;
+}
+
 // ==========================================
 // 📝 前端 Debug 日志流
 // ==========================================
@@ -370,18 +347,17 @@ function pushDebugLog(msg: string) {
     const HH = String(d.getHours()).padStart(2, '0');
     const mm = String(d.getMinutes()).padStart(2, '0');
     const ss = String(d.getSeconds()).padStart(2, '0');
-    const time = `${HH}:${mm}:${ss}`;
-    debugLogs.push(`[${time}] ${msg}`);
+    debugLogs.push(`[${HH}:${mm}:${ss}] ${msg}`);
     if (debugLogs.length > 100) debugLogs.shift();
 }
 
-router.get('/logs', async (req) => { return jsonResponse({ logs: debugLogs }); });
-router.delete('/logs', async (req) => { debugLogs.length = 0; return jsonResponse({ ret: "OK" }); });
+router.get('/logs', async () => jsonResponse({ logs: debugLogs }));
+router.delete('/logs', async () => { debugLogs.length = 0; return jsonResponse({ ret: "OK" }); });
 
 // 🧪 专家模式测试调用接口：仅解析并返回结果，不推送到音箱
 router.post('/expert/test', async (req) => {
     try {
-        const body = req.body ? JSON.parse(typeof req.body === 'string' ? req.body : String.fromCharCode.apply(null, Array.from(req.body as Uint8Array))) : {};
+        const body = parseRequestBody(req);
         const cfg = body.config;
         const keyword = typeof body.keyword === 'string' ? body.keyword : '';
         if (!cfg || !cfg.urlTemplate) return jsonResponse({ error: "缺少有效的配置或 URL" }, 400);
@@ -393,7 +369,6 @@ router.post('/expert/test', async (req) => {
         const searchRes = await searchExpertSongs(cfg, keyword, cfg.limit || 0, collect, typeof body.deviceId === 'string' ? body.deviceId : '');
         const cost = Date.now() - started;
 
-        // 纯指令调用模式：返回调用结果而非歌曲
         if (searchRes && searchRes.isAction) {
             return jsonResponse({
                 ok: !!searchRes.actionOk, cost, logs: testLogs,
@@ -448,16 +423,10 @@ function playHitSound(accountId: string, deviceId: string) {
             const soundUrl = `${baseUrl}/api/v1/jsplugin/miot-helper/static/${soundFile}`;
             const targetApiUrl = `${hostUrl}/api/v1/jsplugin/miot/mina/play-url`;
 
-            const payload = {
-                account_id: accountId,
-                device_id: deviceId,
-                url: soundUrl
-            };
-
             const res = await fetch(targetApiUrl, {
                 method: 'POST',
                 headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+                body: JSON.stringify({ account_id: accountId, device_id: deviceId, url: soundUrl })
             });
 
             if (!res.ok) {
@@ -468,8 +437,6 @@ function playHitSound(accountId: string, deviceId: string) {
         }
     })();
 }
-
-
 
 // ==========================================
 // 🧠 靶向智能纠错
@@ -498,7 +465,6 @@ async function fetchSmartCorrection(keyword: string): Promise<string | null> {
     return null;
 }
 
-
 // ==========================================
 // 🧠 语音智能解析 (NLP) & 平台词提取
 // ==========================================
@@ -511,7 +477,6 @@ const PLAT_WORDS: Record<string, string[]> = {
     mg: ['咪咕音乐', '咪咕']
 };
 
-// 预处理匹配表：最长匹配优先，防止短词误杀长词
 const PLAT_MATCHER = (() => {
     const arr: [string, string][] = [];
     for (const p in PLAT_WORDS) for (const w of PLAT_WORDS[p]) arr.push([p, w]);
@@ -533,7 +498,7 @@ function extractPlatform(text: string) {
     return { platform, keyword: rest.trim() };
 }
 
-const VERB_TOKENS = ['播放', '搜索']; // 恢复原样，把乱序剥离任务交给动态配置
+const VERB_TOKENS = ['播放', '搜索'];
 const CONNECTIVE_TRIM = ['中的', '里面', '里的', '里', '的', '中', '上', '下', '之'];
 
 function stripEdges(s: string) {
@@ -548,10 +513,6 @@ function stripEdges(s: string) {
     return s;
 }
 
-// 🌟 判断某条口令是否允许「无后续关键词」直接执行
-//   - 配置了固定关键词：关键词由配置提供，用户无需再补充
-//   - 专家模式·纯指令调用(action)：只发一次请求，本就不需要关键词
-//   - 专家模式·URL/请求体均不含 {keyword} 占位符：关键词不参与请求
 function isKeywordOptional(route: any): boolean {
     if (!route) return false;
     if (route.fixedKeyword) return true;
@@ -565,12 +526,11 @@ function isKeywordOptional(route: any): boolean {
     return false;
 }
 
-// 解析整句：意图命中 + 提取平台 + 提取动态乱序 + 提取动态截断 + 去废话
 function parseVoiceCommand(query: string) {
     const trimmed = (query || '').trim();
     if (!trimmed) return null;
 
-    // 🌟 1. 动态提取并抠除“乱序/随机”指令词
+    // 1. 动态提取并抠除“乱序/随机”指令词
     let shuffleFlag = false;
     let textToParse = trimmed;
 
@@ -593,17 +553,14 @@ function parseVoiceCommand(query: string) {
     }
     if (!best) return null;
 
-    // 🌟 问答接管：关键词只去掉口令词本身，不做平台词 / 动词 / 连词的剥离
-    //    （否则“问问怎么用百度搜索”会被误删成“怎么用百度”）
+    // 问答接管：仅去掉口令词本身，不做平台词/动词/连词剥离
     if (best.engine === 'qa') {
         const qText = textToParse.split(matchedWord).join('').trim();
         return {
             type: 'qa', engine: 'qa', node: 'default',
             quality: undefined, strategy: undefined,
             platform: null, keyword: qText, matchedWord,
-            limit: 0,
-            shuffleFlag: false,
-            keywordOptional: false,
+            limit: 0, shuffleFlag: false, keywordOptional: false,
             qaCfg: best.qaCfg
         };
     }
@@ -616,9 +573,8 @@ function parseVoiceCommand(query: string) {
     for (const v of VERB_TOKENS) kw = kw.split(v).join('');
     kw = stripEdges(kw.trim()).trim();
 
-    // 🌟 5. 全局动态数量提取引擎 (智能双端触碰算法)
+    // 5. 全局动态数量提取引擎
     let limit = 0;
-
     if (cachedGlobalSettings.enableLimit !== false) {
         const limitPrefixes = Array.isArray(cachedGlobalSettings.limitPrefixes) && cachedGlobalSettings.limitPrefixes.length > 0 ? cachedGlobalSettings.limitPrefixes : DEF_PREFIX;
         const limitSuffixes = Array.isArray(cachedGlobalSettings.limitSuffixes) && cachedGlobalSettings.limitSuffixes.length > 0 ? cachedGlobalSettings.limitSuffixes : DEF_SUFFIX;
@@ -626,16 +582,10 @@ function parseVoiceCommand(query: string) {
         const prefixStr = limitPrefixes.join('|');
         const suffixStr = limitSuffixes.join('|');
 
-        // 构建头部触碰和尾部触碰的动态正则
         const endRegex = new RegExp(`(?:${prefixStr})?(\\d+|[一二两三四五六七八九十]+)\\s*(?:${suffixStr})$`);
         const startRegex = new RegExp(`^(?:${prefixStr})?(\\d+|[一二两三四五六七八九十]+)\\s*(?:${suffixStr})`);
 
-        // 优先检测尾部（解决包含数量词的歌名问题），如果尾部没有，再检测头部
-        let limitMatch = kw.match(endRegex);
-        if (!limitMatch) {
-            limitMatch = kw.match(startRegex);
-        }
-
+        let limitMatch = kw.match(endRegex) || kw.match(startRegex);
         if (limitMatch) {
             const numStr = limitMatch[1];
             if (/^\d+$/.test(numStr)) {
@@ -648,37 +598,27 @@ function parseVoiceCommand(query: string) {
                 else if (numStr.length === 3 && numStr[1] === '十') limit = (zhMap[numStr[0]] || 0) * 10 + (zhMap[numStr[2]] || 0);
                 else limit = cachedGlobalSettings.defaultLimit || DEF_LIMIT;
             }
-            // 成功抠出数字后，将其从关键字中剔除，留下纯净的歌名
             kw = kw.replace(limitMatch[0], '').trim();
         } else {
-            // 🌟 核心逻辑：如果语音没带数量，优先看这个独立口令有没有配置 limit，没有再走全局兜底
             limit = best.limit ? best.limit : (cachedGlobalSettings.defaultLimit || DEF_LIMIT);
         }
     } else {
-        // 如果开关未启用，直接赋默认值，原封不动保留 keyword
-        // 但此时我们仍然要尊重该独立口令可能配置的特殊 limit
         limit = best.limit ? best.limit : (cachedGlobalSettings.defaultLimit || DEF_LIMIT);
     }
 
-    // 🌟 核心逻辑：如果语音没说乱序，看看这个独立口令有没有强行开启乱序
     const finalShuffle = shuffleFlag || !!best.shuffle;
-
-    // 👇 重点修改在这里：判断如果有固定关键字，绝对霸权覆盖掉用户说的词！
-    if (best.fixedKeyword) {
-        kw = best.fixedKeyword;
-    }
+    if (best.fixedKeyword) kw = best.fixedKeyword;
 
     return {
         type: best.type, engine: best.engine, node: best.node,
         quality: best.quality, strategy: best.strategy,
         platform: ep.platform, keyword: kw, matchedWord,
         limit,
-        shuffleFlag: finalShuffle, // 🌟 传出最终运算后的乱序标记
-        keywordOptional: isKeywordOptional(best), // 🌟 该口令是否允许无后续关键词直接执行
+        shuffleFlag: finalShuffle,
+        keywordOptional: isKeywordOptional(best),
         expertCfg: best.expertCfg
     };
 }
-
 
 // ==========================================
 // 🚀 核心：全局意图路由表
@@ -693,9 +633,10 @@ async function rebuildVoiceRoutes() {
         const mfRaw = await songloft.storage.get('xiaoai_mf_configs');
         const exRaw = await songloft.storage.get('xiaoai_expert_configs');
 
-        let wdConfigs = [];
-        let lxConfigs = [];
+        let wdConfigs: any[] = [];
+        let lxConfigs: any[] = [];
         let mfConfigs: any[] = [];
+
         if (!mfRaw || mfRaw === 'null' || mfRaw === '[]') {
             mfConfigs = [
                 { engine: 'musicfree', type: 'search', node: 'default', quality: 'standard', strategy: 'first', isDefault: true, cmds: ['在线歌曲'] },
@@ -718,22 +659,18 @@ async function rebuildVoiceRoutes() {
             if (!Array.isArray(wdConfigs)) wdConfigs = [];
         }
 
-        // 🌟 5 大默认指令定义
         const defaultLx = [
             { engine: 'lxmusic', type: 'play', node: 'default', quality: '320k', strategy: 'first', isDefault: true, cmds: ['搜索歌单'] },
             { engine: 'lxmusic', type: 'search', node: 'default', quality: '320k', strategy: 'first', isDefault: true, cmds: ['搜索歌曲'] },
             { engine: 'lxmusic', type: 'singer', node: 'default', quality: '320k', strategy: 'first', isDefault: true, cmds: ['搜索歌手'] },
             { engine: 'lxmusic', type: 'album', node: 'default', quality: '320k', strategy: 'first', isDefault: true, cmds: ['搜索专辑'] },
             { engine: 'lxmusic', type: 'rank', node: 'default', quality: '320k', strategy: 'first', isDefault: true, cmds: ['搜索榜单'] }
-
         ];
 
         if (!lxRaw || lxRaw === 'null' || lxRaw === '[]') {
-            // 全新安装：全部注入
             lxConfigs = [...defaultLx];
             await safeStorageSet('xiaoai_lx_configs', JSON.stringify(lxConfigs));
         } else {
-            // 升级覆盖：查漏补缺
             try { lxConfigs = typeof lxRaw === 'string' ? JSON.parse(lxRaw) : lxRaw; } catch (e) {}
             if (!Array.isArray(lxConfigs)) lxConfigs = [];
 
@@ -749,7 +686,6 @@ async function rebuildVoiceRoutes() {
 
         const allConfigs = [...wdConfigs, ...lxConfigs, ...mfConfigs];
 
-        // 🌟 专家模式配置 (纯自定义，不注入任何默认口令)
         let exConfigs: any[] = [];
         if (exRaw && exRaw !== 'null' && exRaw !== '[]') {
             try { exConfigs = typeof exRaw === 'string' ? JSON.parse(exRaw) : exRaw; } catch (e) {}
@@ -757,14 +693,11 @@ async function rebuildVoiceRoutes() {
         }
 
         for (const cfg of allConfigs) {
-            // 🌟 拦截被禁用的口令组，如果设为 false 则直接跳过，不挂载到路由表
             if (cfg.enabled === false) continue;
-
             const engine = cfg.engine || 'webdav';
             if (Array.isArray(cfg.cmds)) {
                 for (const cmd of cfg.cmds) {
                     if (cmd) {
-                        // 👇 如果启用了，就把关键字拿出来；否则置空
                         const fixedKeyword = cfg.enableFixedKeyword && cfg.fixedKeyword ? cfg.fixedKeyword : undefined;
                         voiceRoutes[cmd] = { type: cfg.type, engine, node: cfg.node, quality: cfg.quality, strategy: cfg.strategy, limit: cfg.limit, shuffle: cfg.shuffle, fixedKeyword };
                     }
@@ -772,26 +705,17 @@ async function rebuildVoiceRoutes() {
             }
         }
 
-        // 🌟 挂载专家模式自定义口令
         for (const cfg of exConfigs) {
             if (cfg.enabled === false) continue;
             if (Array.isArray(cfg.cmds)) {
                 for (const cmd of cfg.cmds) {
                     if (cmd) {
-                        voiceRoutes[cmd] = {
-                            type: 'expert',
-                            engine: 'expert',
-                            node: 'default',
-                            limit: cfg.limit,
-                            shuffle: cfg.shuffle,
-                            expertCfg: cfg
-                        };
+                        voiceRoutes[cmd] = { type: 'expert', engine: 'expert', node: 'default', limit: cfg.limit, shuffle: cfg.shuffle, expertCfg: cfg };
                     }
                 }
             }
         }
 
-        // 🌟 挂载问答接管口令 (独立配置：xiaoai_qa_config)
         const qaRaw = await songloft.storage.get('xiaoai_qa_config');
         cachedQaConfig = null;
         if (qaRaw && qaRaw !== 'null') {
@@ -828,14 +752,11 @@ async function createPushPlaylistAndPlay(songs: any[], accountId: string, device
 
     try {
         const targetPlaylistName = getTargetPlaylistName();
-
         const hostUrl = await songloft.plugin.getHostUrl();
         const token = await songloft.plugin.getToken();
         const headers = { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' };
 
-        // ====================================
         // 🌟 提前并行的 TTS 播报环节
-        // ====================================
         const firstSong = songs[0];
         const artist = (firstSong?.artist || firstSong?.singer || '').trim();
         const title = (firstSong?.title || firstSong?.name || '未知歌曲').trim();
@@ -846,17 +767,11 @@ async function createPushPlaylistAndPlay(songs: any[], accountId: string, device
         cancelAllTimers(accountId, deviceId);
 
         let expectedTtsDelayMs = 0;
-        let ttsStartTime = Date.now(); // 记录起跑时间
+        const ttsStartTime = Date.now();
 
         if (cachedGlobalSettings.summaryTTS !== 'off') {
-            let playSuffix = "";
-            if (!artist || artist === '未知歌手') {
-                playSuffix = `歌曲 ${title}`;
-            } else {
-                playSuffix = `${artist}的${title}`;
-            }
-
-            let ttsText = collectionName
+            const playSuffix = (!artist || artist === '未知歌手') ? `歌曲 ${title}` : `${artist}的${title}`;
+            const ttsText = collectionName
                 ? `匹配到歌单${collectionName}，共${count}首，即将播放${playSuffix}`
                 : `匹配到${count}首，即将播放${playSuffix}`;
 
@@ -864,11 +779,8 @@ async function createPushPlaylistAndPlay(songs: any[], accountId: string, device
 
             const zhCount = (ttsText.match(/[\u4e00-\u9fa5]/g) || []).length;
             const enWordCount = (ttsText.match(/[a-zA-Z0-9]+/g) || []).length;
-            const totalSyllables = zhCount + (enWordCount * 2);
-            expectedTtsDelayMs = Math.ceil(totalSyllables / 4.5) * 1000;
+            expectedTtsDelayMs = Math.ceil((zhCount + enWordCount * 2) / 4.5) * 1000;
 
-            // ⚠️ 重点：这里直接 fetch 发送，不再 await 阻塞！
-            // 让请求发出去后代码立刻往下走，实现"小爱说话"和"后台建单"双管齐下！
             fetch(`${hostUrl}/api/v1/jsplugin/miot/mina/tts`, {
                 method: 'POST',
                 headers,
@@ -877,13 +789,10 @@ async function createPushPlaylistAndPlay(songs: any[], accountId: string, device
                 if (!res.ok) pushDebugLog(`⚠️ TTS 发送失败 (HTTP ${res.status})`);
             }).catch(e => pushDebugLog(`⚠️ TTS 发生异常: ${e}`));
 
-            const delaySec = (expectedTtsDelayMs / 1000).toFixed(1);
-            pushDebugLog(`⏳ TTS 已异步下发，预计耗时 ${delaySec} 秒 (期间后台将同步执行建单入库)...`);
+            pushDebugLog(`⏳ TTS 已异步下发，预计耗时 ${(expectedTtsDelayMs / 1000).toFixed(1)} 秒 (期间后台将同步执行建单入库)...`);
         }
 
-        // ====================================
-        // 1. [统一环节] 一步到位删除旧歌单及连带歌曲
-        // ====================================
+        // 1. 删除旧推送歌单及连带歌曲
         let oldPlaylistId: number | null = null;
         try {
             const playlists = (await songloft.playlists.list()) ?? [];
@@ -896,23 +805,19 @@ async function createPushPlaylistAndPlay(songs: any[], accountId: string, device
             await fetch(`${hostUrl}/api/v1/playlists/${oldPlaylistId}?delete_songs=true`, { method: 'DELETE', headers });
         }
 
-        // ====================================
-        // 2. [统一环节] 创建全新歌单
-        // ====================================
+        // 2. 创建全新推送歌单
         pushDebugLog(`➕ 正在创建全新推送歌单 [${targetPlaylistName}]...`);
         const createPlRes = await fetch(`${hostUrl}/api/v1/playlists`, { method: 'POST', headers, body: JSON.stringify({ name: targetPlaylistName, type: 'normal' }) });
         const newPlaylistId = (await createPlRes.json()).id;
         const songNames = songs.map(s => s.title || s.name || '未知').slice(0, 3).join(', ') + (songs.length > 3 ? ' 等' : '');
 
-        // ====================================
-        // 3. [分流环节] 尊重各引擎独特的入库协议
-        // ====================================
+        // 3. 分流入库
         let isImportSuccess = false;
 
         if (engine === 'lxmusic') {
             pushDebugLog(`🔗 [LXMusic通道] 正在通过专属接口导入 ${songs.length} 首歌曲 (${songNames})...`);
             const importRes = await fetch(`${hostUrl}/api/v1/jsplugin/lxmusic/api/songs/import`, {
-                method: 'POST', headers, body: JSON.stringify({ songs: songs, playlist_id: String(newPlaylistId), new_playlist_name: "" })
+                method: 'POST', headers, body: JSON.stringify({ songs, playlist_id: String(newPlaylistId), new_playlist_name: "" })
             });
             if (importRes.ok) {
                 const importData = await importRes.json();
@@ -921,31 +826,53 @@ async function createPushPlaylistAndPlay(songs: any[], accountId: string, device
             } else {
                 throw new Error(`LXMusic 歌曲导入失败 (HTTP ${importRes.status})`);
             }
-
         } else if (engine === 'webdav' || engine === 'musicfree' || engine === 'expert') {
             const channelName = engine === 'musicfree' ? 'MusicFree' : (engine === 'expert' ? '专家模式' : 'WebDAV');
             pushDebugLog(`🔗 [${channelName}通道] 正在向系统注册 ${songs.length} 首远程歌曲 (${songNames})...`);
 
             const regRes = await fetch(`${hostUrl}/api/v1/songs/remote`, { method: 'POST', headers, body: JSON.stringify(songs) });
-            const songIds = ((await regRes.json()).songs || []).map((s: any) => s.id);
+            const regSongs = (await regRes.json()).songs || [];
 
-            if (songIds.length > 0) {
-                await fetch(`${hostUrl}/api/v1/playlists/${newPlaylistId}/songs`, { method: 'POST', headers, body: JSON.stringify({ song_ids: songIds }) });
-                isImportSuccess = true;
+            // 按传入 songs 的 dedup_key 对齐顺序，防止后端批量返回打乱排序
+            const idByDedup = new Map<string, any>();
+            for (const rs of regSongs) {
+                if (rs.dedup_key && !idByDedup.has(rs.dedup_key)) {
+                    idByDedup.set(rs.dedup_key, rs.id);
+                }
             }
 
+            let songIds: any[] = [];
+            if (idByDedup.size > 0) {
+                const seenIds = new Set<any>();
+                for (const s of songs) {
+                    const id = s.dedup_key ? idByDedup.get(s.dedup_key) : undefined;
+                    if (id !== undefined && !seenIds.has(id)) {
+                        seenIds.add(id);
+                        songIds.push(id);
+                    }
+                }
+            }
+            if (songIds.length === 0) {
+                songIds = regSongs.map((s: any) => s.id);
+            }
+
+            if (songIds.length > 0) {
+                await fetch(`${hostUrl}/api/v1/playlists/${newPlaylistId}/songs`, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ song_ids: songIds })
+                });
+                isImportSuccess = true;
+            }
         } else {
             pushDebugLog(`⚠️ 尚未实现引擎 [${engine}] 的入库逻辑，已跳过`);
         }
 
-        // ====================================
-        // 4. [统一环节] 下发小爱设备播放
-        // ====================================
+        // 4. 下发小爱设备播放
         if (isImportSuccess) {
-            // 🌟 结算环节：算算后台干活花了多久，把这部分时间抵扣掉
             if (expectedTtsDelayMs > 0) {
-                const elapsed = Date.now() - ttsStartTime; // 后台跑了多长时间
-                const remaining = expectedTtsDelayMs - elapsed; // TTS 还剩多少时间没念完
+                const elapsed = Date.now() - ttsStartTime;
+                const remaining = expectedTtsDelayMs - elapsed;
 
                 if (remaining > 0) {
                     pushDebugLog(`⏳ 入库等前置操作耗时 ${(elapsed / 1000).toFixed(1)} 秒，继续等待 TTS 播完剩余的 ${(remaining / 1000).toFixed(1)} 秒...`);
@@ -974,25 +901,15 @@ async function createPushPlaylistAndPlay(songs: any[], accountId: string, device
 
 // ==========================================
 // 🔓 自由补位（可选，默认关闭）
-// ------------------------------------------------------------------
-// 场景：用户没喊「问问/问一下」口令，只是正常跟小爱聊天，结果小爱答不上来
-//      （"对不起，我还在学习中"），此时也允许大模型补位。
-// 为什么默认关闭：没有口令词就没有"这条指令归我"的边界，
-//      一旦开着，普通对话也可能被抢走。只在「小爱明确答不上来」时才接管，
-//      正常指令（下一首/暂停/天气…）小爱都有回答 → 判定为答上来了 → 不接管。
-// 为什么不与「全接管」模式共存：全接管的语义就是"每条命中口令的都要我的答案"，
-//      把它套到所有对话上会变成无条件抢占。
 // ==========================================
 function tryFreeFallback(query: string, accountId: string, deviceId: string) {
     try {
         const cfg = cachedQaConfig || {};
-        if (cfg.enabled === false) return;
-        if (!cfg.freeFallback) return;
+        if (cfg.enabled === false || !cfg.freeFallback) return;
         if ((cfg.qaMode === 'takeover' ? 'takeover' : 'fallback') !== 'fallback') return;
 
         const scope = `${accountId}_${deviceId}`;
         const v = judgeNativeAnswer(getNativeAnswer(scope), cfg.fallbackPatterns);
-        // 没抓到回答 ≠ 答不上来：小爱可能只是这轮没理（还在处理/别的设备），别抢
         if (v.usable || v.reason === 'empty') return;
 
         const why = v.reason === 'matched' ? `命中「${v.matched}」` : v.reason;
@@ -1006,9 +923,7 @@ function tryFreeFallback(query: string, accountId: string, deviceId: string) {
     }
 }
 
-// 🔔 问答接管的前置提示：确定要调大模型了，先说一声，别让用户以为没听见。
-//    ⚠️ 必须与「连续打断窗口」互斥 —— 窗口每 intervalMs 就补一发 stop，
-//    会把插件自己刚播出去的提示语掐掉。调用方据此强制走单发打断。
+// 🔔 问答接管前置提示
 async function playAiHint(accountId: string, deviceId: string, cfg: any, mode: 'off' | 'tts' | 'sound') {
     if (mode === 'off') return;
     try {
@@ -1042,13 +957,9 @@ async function playAiHint(accountId: string, deviceId: string, cfg: any, mode: '
 // 🎯 语音口令处理总入口
 async function handleVoiceCommand(cmdType: string, engine: string, nodeName: string, rawKeyword: string, accountId: string, deviceId: string, quality?: string, strategy?: string, parsedPlatform?: string | null, shuffleFlag?: boolean, parsedLimit?: number, expertCfg?: any) {
     const doShuffle = !!shuffleFlag;
-
-    // 🔇 任何新口令进来，先收掉上一轮可能还开着的打断窗口：
-    //    否则「问完天气马上点歌」时，旧窗口会把刚起的音乐一遍遍掐掉。
     cancelStopBurst(`${accountId}_${deviceId}`);
 
     // === 问答接管处理分支 ===
-    // 链路：命中口令 → 打断小爱 → 缓冲 → 大模型整段生成 → TTS 播报
     if (engine === 'qa') {
         const question = (rawKeyword || '').trim();
         if (!question) {
@@ -1060,22 +971,14 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
         const qaCfg = cachedQaConfig || {};
         cancelAllTimers(accountId, deviceId);
 
-        // 防抢话：同设备上后来的提问顶替先前的，避免两个回答串台播出
         const scope = `${accountId}_${deviceId}`;
         const mySeq = (qaRequestSeq.get(scope) || 0) + 1;
         qaRequestSeq.set(scope, mySeq);
-
-        // 上一题若还留着打断窗口，先收手再换新的
         cancelStopBurst(scope);
 
-        // ==== 接管时机判定：补位（默认）/ 全接管 ====
-        // 为什么要「补位」：真机实测连续下发 4 次停止指令，小爱的原生回答照样念完 ——
-        // 设备侧起播时机不可控，我们抢不过它。与其抢，不如只在它答不上来时才让大模型上。
         const qaMode = qaCfg.qaMode === 'takeover' ? 'takeover' : 'fallback';
-
         let nativeRaw = getNativeAnswer(scope);
         if (qaMode === 'fallback' && !nativeRaw) {
-            // 回答通常与 query 同帧到达；万一慢一拍，最多再等这么久再判定（设 0 即不等）
             const waitMs = clampInt(qaCfg.waitNativeMs, 0, 3000, QA_DEFAULTS.waitNativeMs);
             const deadline = Date.now() + waitMs;
             while (waitMs > 0 && Date.now() < deadline && !nativeRaw) {
@@ -1085,38 +988,24 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
         }
 
         const verdict = qaMode === 'fallback'
-            // ⚠️ 这里必须传原始值：parsePatternList 会把 undefined 也变成 []，
-            //    而「没配过」(用默认表) 与「显式清空」(永不接管) 是两种语义，不能混。
             ? judgeNativeAnswer(nativeRaw, qaCfg.fallbackPatterns)
             : { usable: false, reason: 'takeover' as const, matched: '' };
 
         if (verdict.usable) {
-            // 小爱答上来了 → 闭嘴。不下发任何 stop、不请求大模型，用户只听到一遍。
             pushDebugLog(`🙊 [问答] 小爱已作答（${nativeRaw.length} 字），本次不接管: ${nativeRaw.slice(0, 40)}`);
             return;
         }
 
-        // 小爱自己的回答作为参考上下文（走到这儿说明它没答上来；
-        // 但全接管模式下它可能是答对了的 —— 不带它会出现「掐掉正确的、播出错误的」，
-        // 例：问天气，小爱有实时数据答得对，大模型没实时信息就会编，真机已复现）。
         const nativeRef = normalizeNativeAnswer(nativeRaw);
-
         const startedAt = Date.now();
         const modeTag = qaMode === 'fallback' ? '补位接管' : '全部接管';
         const failTag = verdict.reason === 'matched' ? `｜小爱答不上来: 命中「${verdict.matched}」` : '';
         const refTag = nativeRef ? `｜带原生回答 ${nativeRef.length} 字作参考` : '｜无原生回答可参考';
         pushDebugLog(`🧠 [问答] 命中提问: "${question}"（${modeTag}${failTag}${refTag}）`);
 
-        // 1. 先发大模型请求（不 await），与「打断小爱」并行 —— 省掉串行的 ~400ms
         const llmPromise = askLlm(qaCfg, question, pushDebugLog, { now: formatNow() }, nativeRef)
             .catch((e) => { pushDebugLog(`⚠️ [问答] 引擎异常: ${e}`); return null; });
 
-        // 2. 打断小爱自己的应答。
-        //    burst：整个等待大模型的窗口内反复 stop —— 设备何时起播不可控，
-        //           单发 stop 可能落在起播前的空档上而空转（详见 startStopBurst 注释）。
-        //    once：只打一发。
-        //    ⚠️ 开了前置提示就**必须**走 once：提示语是我们自己刚播的 TTS，
-        //    窗口的补发 stop 会把它连播到一半掐掉。
         const hintMode = (qaCfg.aiHint === 'tts' || qaCfg.aiHint === 'sound') ? qaCfg.aiHint as 'tts' | 'sound' : 'off';
         const interruptMode = (hintMode !== 'off' || qaCfg.interruptMode === 'once') ? 'once' : 'burst';
         const intervalMs = clampInt(qaCfg.interruptIntervalMs, 150, 3000, 350);
@@ -1124,17 +1013,12 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
 
         let burst: StopBurst | null = null;
         if (interruptMode === 'burst') {
-            // 窗口上限取 min(大模型超时, 8s)：跑太久没必要（原生应答在窗口开头就该被打掉了），
-            // 而且能缩小「窗口还开着、用户已经转去点歌」时的误伤面。
-            const burstMaxMs = Math.min(llmTimeoutMs, 8000);
-            burst = startStopBurst(accountId, deviceId, scope, mySeq, intervalMs, burstMaxMs);
+            burst = startStopBurst(accountId, deviceId, scope, mySeq, intervalMs, Math.min(llmTimeoutMs, 8000));
             stopBursts.set(scope, burst);
         } else {
             await stopMiotPlayer(accountId, deviceId);
         }
 
-        // 2.5 前置提示：单发 stop 已落地，这里发提示不会被自己的 stop 掐掉。
-        //     与大模型请求并行，不额外增加端到端延迟。
         const hintAt = Date.now();
         if (hintMode !== 'off') {
             await playAiHint(accountId, deviceId, qaCfg, hintMode);
@@ -1142,11 +1026,8 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
 
         const answer = await llmPromise;
 
-        // 3. 收手：停掉打断窗口，报一下总共打了几发（便于真机调间隔）
         if (burst) {
             burst.stop();
-            // ⚠️ 只清理自己的那一份：期间若有新提问进来，它已经在表里放了自己的窗口，
-            //    无条件 delete 会把新窗口从表里摘掉，导致后续"收手闸门"再也找不到它。
             if (stopBursts.get(scope) === burst) stopBursts.delete(scope);
             if (burst.count > 1) {
                 pushDebugLog(`🔇 [问答] 打断窗口共下发 ${burst.count} 次停止指令（间隔 ${intervalMs}ms）`);
@@ -1158,30 +1039,22 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
             return;
         }
 
-        // 若期间用户又提了新问题，本次结果作废，不再抢播
         if (qaRequestSeq.get(scope) !== mySeq) {
             pushDebugLog('🚫 [问答] 本次回答已被更新的提问顶替，放弃播报');
             return;
         }
 
-        // 4. 收尾再播答案 TTS。两种走法：
-        //    · 没提示语 → 补一发 stop 清掉可能刚起播的原生回答 + 300ms 缓冲（两者并行）；
-        //    · 有提示语 → **绝不能再下发 stop**（会把自己的提示掐掉），
-        //      改为等提示语播满 aiHintHoldMs 再送答案；大模型比提示语还快时也至少留 300ms。
         if (hintMode !== 'off') {
             const holdMs = clampInt(qaCfg.aiHintHoldMs, 500, 6000, QA_DEFAULTS.aiHintHoldMs);
             const waitMs = Math.max(300, hintAt + holdMs - Date.now());
             await new Promise((r) => setTimeout(r, waitMs));
         } else {
-            // 打断窗口的最后一发可能已经过去 intervalMs，期间起播的原生回答要靠这一发打掉；
-            // 300ms 缓冲是官方 miot 插件同款做法，规避“打断后立即播 TTS 被吞”。
             await Promise.all([
                 stopMiotPlayer(accountId, deviceId, { quiet: true }),
                 new Promise((r) => setTimeout(r, 300))
             ]);
         }
 
-        // 5. TTS 播报回答
         try {
             const hostUrl = await songloft.plugin.getHostUrl();
             const token = await songloft.plugin.getToken();
@@ -1212,11 +1085,10 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
 
     // === 专家模式处理分支 ===
     if (engine === 'expert') {
-        let effectiveLimit = (parsedLimit && parsedLimit > 0) ? parsedLimit : (cachedGlobalSettings.defaultLimit || 500);
+        const effectiveLimit = (parsedLimit && parsedLimit > 0) ? parsedLimit : (cachedGlobalSettings.defaultLimit || DEF_LIMIT);
         try {
             const searchRes = await searchExpertSongs(expertCfg, rawKeyword, effectiveLimit, pushDebugLog, deviceId);
 
-            // 纯指令调用模式：只发请求 + 可选 TTS 回话，不播放音乐
             if (searchRes && searchRes.isAction) {
                 if (searchRes.actionOk) {
                     cancelAllTimers(accountId, deviceId);
@@ -1232,18 +1104,8 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
             if (searchRes === null || searchRes.songs.length === 0) {
                 await playFailedSound(accountId, deviceId);
             } else {
-                const songs = searchRes.songs;
-                const collectionName = searchRes.collectionName;
-
-                let finalSongs = doShuffle && songs.length > 1 ? songs.slice().sort(() => Math.random() - 0.5) : songs;
-                if (doShuffle && songs.length > 1) pushDebugLog(`🎲 已开启随机播放，打乱 ${songs.length} 首歌曲顺序`);
-
-                if (finalSongs.length > effectiveLimit) {
-                    pushDebugLog(`✂️ 触发数量限制: 已截取前 ${effectiveLimit} 首歌曲`);
-                    finalSongs = finalSongs.slice(0, effectiveLimit);
-                }
-
-                await createPushPlaylistAndPlay(finalSongs, accountId, deviceId, 'expert', collectionName);
+                const finalSongs = applyShuffleAndLimit(searchRes.songs, doShuffle, parsedLimit);
+                await createPushPlaylistAndPlay(finalSongs, accountId, deviceId, 'expert', searchRes.collectionName);
             }
         } catch (e) {
             pushDebugLog(`⚠️ 专家模式执行异常: ${e}`);
@@ -1259,7 +1121,7 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
         let actualStrategy = strategy || 'first';
 
         if (parsedPlatform) {
-            actualPlatform = parsedPlatform; // 🌟 语音显式指定的平台词优先级最高
+            actualPlatform = parsedPlatform;
             pushDebugLog(`🎯 语音平台词命中: [${PLAT_MAP[actualPlatform] || actualPlatform}]，覆盖节点配置`);
         } else if (nodeName === 'default') {
             try {
@@ -1276,35 +1138,18 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
                 actualStrategy = 'first';
             }
 
-            const platMap: Record<string, string> = { wy: '网易云', tx: 'QQ音乐', kg: '酷狗', kw: '酷我', mg: '咪咕' };
             const stratMap: Record<string, string> = { first: '默认首个', random: '随机抽取', play_count: '热度优先', total: '数量优先' };
-            const cnPlat = platMap[actualPlatform] || actualPlatform;
-            const cnStrat = stratMap[actualStrategy] || actualStrategy;
-            pushDebugLog(`⚙️ 触发全局默认策略: 平台[${cnPlat}], 音质[${actualQuality}], 策略[${cnStrat}]`);
+            pushDebugLog(`⚙️ 触发全局默认策略: 平台[${PLAT_MAP[actualPlatform] || actualPlatform}], 音质[${actualQuality}], 策略[${stratMap[actualStrategy] || actualStrategy}]`);
         }
 
         try {
-            // 👇 修改：接收返回的对象
             const searchRes = await searchLxMusicSongs(cmdType, actualPlatform, rawKeyword, actualStrategy, actualQuality, pushDebugLog);
 
             if (searchRes === null || searchRes.songs.length === 0) {
                 await playFailedSound(accountId, deviceId);
             } else {
-                const songs = searchRes.songs;
-                const collectionName = searchRes.collectionName; // 👇 提取出歌单名
-
-                let effectiveLimit = (parsedLimit && parsedLimit > 0) ? parsedLimit : (cachedGlobalSettings.defaultLimit || 500);
-                let finalSongs = doShuffle && songs.length > 1 ? songs.slice().sort(() => Math.random() - 0.5) : songs;
-                if (doShuffle && songs.length > 1) pushDebugLog(`🎲 已开启随机播放，打乱 ${songs.length} 首歌曲顺序`);
-
-                // 🌟 统一截取逻辑
-                if (finalSongs.length > effectiveLimit) {
-                    pushDebugLog(`✂️ 触发数量限制: 已截取前 ${effectiveLimit} 首歌曲`);
-                    finalSongs = finalSongs.slice(0, effectiveLimit);
-                }
-
-                // 👇 修改：把歌单名传给最终的推流大管家
-                await createPushPlaylistAndPlay(finalSongs, accountId, deviceId, 'lxmusic', collectionName);
+                const finalSongs = applyShuffleAndLimit(searchRes.songs, doShuffle, parsedLimit);
+                await createPushPlaylistAndPlay(finalSongs, accountId, deviceId, 'lxmusic', searchRes.collectionName);
             }
         } catch (e) {
             pushDebugLog(`⚠️ LXMusic 执行异常: ${e}`);
@@ -1318,7 +1163,7 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
         let actualPlatform = nodeName;
         let actualQuality = quality || 'standard';
         let actualStrategy = strategy || 'first';
-        let effectiveLimit = (parsedLimit && parsedLimit > 0) ? parsedLimit : (cachedGlobalSettings.defaultLimit || 500);
+        const effectiveLimit = (parsedLimit && parsedLimit > 0) ? parsedLimit : (cachedGlobalSettings.defaultLimit || DEF_LIMIT);
 
         if (nodeName === 'default') {
             try {
@@ -1342,13 +1187,9 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
             let searchRes: { songs: any[], collectionName: string } | null = null;
 
             if (cmdType === 'search') {
-                // 搜单曲
                 const songs = await searchMusicFreeSongs(actualPlatform, rawKeyword, actualQuality, effectiveLimit, pushDebugLog);
-                if (songs && songs.length > 0) {
-                    searchRes = { songs: songs, collectionName: "" };
-                }
+                if (songs && songs.length > 0) searchRes = { songs, collectionName: "" };
             } else if (cmdType === 'play') {
-                // 搜歌单
                 searchRes = await searchMusicFreePlaylists(actualPlatform, rawKeyword, actualQuality, actualStrategy, effectiveLimit, pushDebugLog);
             } else {
                 pushDebugLog(`⚠️ MusicFree 尚不支持指令类型 [${cmdType}]，已中断`);
@@ -1360,15 +1201,9 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
                 pushDebugLog(`💀 未在 MusicFree 搜到关于 "${rawKeyword}" 的音乐，放弃操作`);
                 await playFailedSound(accountId, deviceId);
             } else {
-                const songs = searchRes.songs;
-                const collectionName = searchRes.collectionName;
-
-                pushDebugLog(`🎉 MusicFree 成功集结 ${songs.length} 首歌曲！`);
-                let finalSongs = doShuffle && songs.length > 1 ? songs.slice().sort(() => Math.random() - 0.5) : songs;
-                if (doShuffle && songs.length > 1) pushDebugLog(`🎲 已开启随机播放，打乱 ${songs.length} 首歌曲顺序`);
-
-                // 送入大管家推流
-                await createPushPlaylistAndPlay(finalSongs, accountId, deviceId, 'musicfree', collectionName);
+                pushDebugLog(`🎉 MusicFree 成功集结 ${searchRes.songs.length} 首歌曲！`);
+                const finalSongs = applyShuffleAndLimit(searchRes.songs, doShuffle, parsedLimit);
+                await createPushPlaylistAndPlay(finalSongs, accountId, deviceId, 'musicfree', searchRes.collectionName);
             }
         } catch (e) {
             pushDebugLog(`⚠️ MusicFree 执行异常: ${e}`);
@@ -1394,11 +1229,8 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
                 pushDebugLog(`💡 云端精准重写纠错: "${rawKeyword}" -> "${correction}"`);
                 pushDebugLog(`🔄 使用纠错关键字 "${correction}" 再次搜索 WebDAV 歌曲...`);
                 songs = await searchWebDavSongs(nodeName, correction, pushDebugLog) || [];
-                if (songs.length > 0) {
-                    pushDebugLog(`🎉 纠错后成功搜索到 ${songs.length} 首 WebDAV 歌曲`);
-                } else {
-                    pushDebugLog(`❌ 纠错关键字 "${correction}" 仍未搜到任何 WebDAV 歌曲`);
-                }
+                if (songs.length > 0) pushDebugLog(`🎉 纠错后成功搜索到 ${songs.length} 首 WebDAV 歌曲`);
+                else pushDebugLog(`❌ 纠错关键字 "${correction}" 仍未搜到任何 WebDAV 歌曲`);
             } else {
                 pushDebugLog(`⚠️ 未能获得云端纠错建议`);
             }
@@ -1407,15 +1239,7 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
         }
 
         if (songs && songs.length > 0) {
-            let effectiveLimit = (parsedLimit && parsedLimit > 0) ? parsedLimit : (cachedGlobalSettings.defaultLimit || 500);
-            let finalSongs = doShuffle && songs.length > 1 ? songs.slice().sort(() => Math.random() - 0.5) : songs;
-            if (doShuffle && songs.length > 1) pushDebugLog(`🎲 已开启随机播放，打乱 ${songs.length} 首歌曲顺序`);
-
-            if (finalSongs.length > effectiveLimit) {
-                pushDebugLog(`✂️ 触发数量限制: 已截取前 ${effectiveLimit} 首歌曲`);
-                finalSongs = finalSongs.slice(0, effectiveLimit);
-            }
-
+            const finalSongs = applyShuffleAndLimit(songs, doShuffle, parsedLimit);
             await createPushPlaylistAndPlay(finalSongs, accountId, deviceId, 'webdav', "");
         } else {
             pushDebugLog(`💀 彻底未搜到关于此关键字的音乐，放弃操作`);
@@ -1424,47 +1248,13 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
 
     } else if (cmdType === 'play') {
         pushDebugLog(`📂 开始在 WebDAV 节点 [${nodeName}] 中匹配歌单: "${rawKeyword}"`);
-        let realNode = nodeName;
-
-        if (nodeName === 'default') {
-            try {
-                const cfgRaw = await songloft.storage.get('webdav_config');
-                if (cfgRaw) {
-                    const cfg = typeof cfgRaw === 'string' ? JSON.parse(cfgRaw) : cfgRaw;
-                    realNode = cfg?.settings?.default_server || '';
-                    if (!realNode && cfg?.roots) {
-                        const availableNodes = Object.keys(cfg.roots);
-                        if (availableNodes.length > 0) {
-                            realNode = availableNodes[0];
-                            pushDebugLog(`💡 自动将节点降级为首个可用节点: [${realNode}]`);
-                        }
-                    }
-                }
-            } catch (e) { realNode = ''; }
-        }
-        if (!realNode) {
-            pushDebugLog(`⚠️ 未配置默认 WebDAV 节点，熔断`);
+        const loaded = await loadWebDavLib(nodeName, pushDebugLog);
+        if (!loaded) {
             await playFailedSound(accountId, deviceId);
             return;
         }
 
-        const libRaw = await songloft.storage.get(`webdav_lib_${realNode}`);
-
-        if (!libRaw) {
-            pushDebugLog(`⚠️ WebDAV 节点 [${realNode}] 尚未建立曲库索引，请前往面板点击【建立全库索引】！`);
-            await playFailedSound(accountId, deviceId);
-            return;
-        }
-
-        const libData = typeof libRaw === 'string' ? JSON.parse(libRaw) : libRaw;
-        const library = libData.library || {};
-
-        if (Object.keys(library).length === 0) {
-            pushDebugLog(`⚠️ WebDAV 节点 [${realNode}] 曲库数据为空，请前往面板检查路径并重新扫描！`);
-            await playFailedSound(accountId, deviceId);
-            return;
-        }
-
+        const { libData, library } = loaded;
         const findFolderSongs = (kw: string) => {
             const lk = kw.toLowerCase();
             for (const folder in library) if (folder.toLowerCase().includes(lk)) return { folder, songs: library[folder] || [] };
@@ -1480,11 +1270,8 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
                 pushDebugLog(`💡 云端精准重写纠错: "${rawKeyword}" -> "${correction}"`);
                 pushDebugLog(`🔄 使用纠错关键字 "${correction}" 再次匹配 WebDAV 歌单...`);
                 result = findFolderSongs(correction);
-                if (result.songs.length > 0) {
-                    pushDebugLog(`🎉 纠错后成功匹配到歌单: [${result.folder}] (含 ${result.songs.length} 首歌曲)`);
-                } else {
-                    pushDebugLog(`❌ 纠错关键字 "${correction}" 仍未找到匹配的 WebDAV 歌单`);
-                }
+                if (result.songs.length > 0) pushDebugLog(`🎉 纠错后成功匹配到歌单: [${result.folder}] (含 ${result.songs.length} 首歌曲)`);
+                else pushDebugLog(`❌ 纠错关键字 "${correction}" 仍未找到匹配的 WebDAV 歌单`);
             } else {
                 pushDebugLog(`⚠️ 未能获得云端纠错建议`);
             }
@@ -1493,17 +1280,14 @@ async function handleVoiceCommand(cmdType: string, engine: string, nodeName: str
         }
 
         if (result.songs.length > 0) {
-            let matchedSongs = result.songs;
-
-            let effectiveLimit = (parsedLimit && parsedLimit > 0) ? parsedLimit : (cachedGlobalSettings.defaultLimit || 500);
-            let finalSongs = doShuffle && matchedSongs.length > 1 ? matchedSongs.slice().sort(() => Math.random() - 0.5) : matchedSongs;
-            if (doShuffle && matchedSongs.length > 1) pushDebugLog(`🎲 已开启随机播放，打乱 ${matchedSongs.length} 首歌曲顺序`);
-
-            if (finalSongs.length > effectiveLimit) {
-                pushDebugLog(`✂️ 触发数量限制: 已截取前 ${effectiveLimit} 首歌曲`);
-                finalSongs = finalSongs.slice(0, effectiveLimit);
+            const matchedSongs = result.songs.slice();
+            const sortRule = libData.sorts && libData.sorts[result.folder];
+            if (sortRule && sortRule.type && sortRule.type !== 'random') {
+                sortDavSongs(matchedSongs, sortRule);
+                pushDebugLog(`🔃 已按歌单 [${result.folder}] 的排序规则 (${sortRule.type} / ${sortRule.order || 'asc'}) 排序`);
             }
 
+            const finalSongs = applyShuffleAndLimit(matchedSongs, doShuffle, parsedLimit);
             await createPushPlaylistAndPlay(finalSongs, accountId, deviceId, 'webdav', result.folder);
         } else {
             pushDebugLog(`💀 彻底未找到匹配的歌单，放弃操作`);
@@ -1551,23 +1335,15 @@ async function connectWebSocket() {
             try {
                 const msg = JSON.parse(event.data);
                 if (msg.type === 'message' && msg.data) {
-                    // 🌟 小爱自己的回答本来就在推送里（扁平结构 answer / 旧嵌套 response.answer[0].content），
-                    //    此前只读了 query 未用它。记录进诊断日志，便于后续做“按小爱回答质量决定是否接管”。
-                    const xiaoaiAnswer = msg.data.answer
-                        || (msg.data.message?.response?.answer?.[0]?.content);
+                    const xiaoaiAnswer = msg.data.answer || (msg.data.message?.response?.answer?.[0]?.content);
                     if (xiaoaiAnswer && typeof xiaoaiAnswer === 'string' && xiaoaiAnswer.trim()) {
-                        // 缓存起来：① 作为大模型的参考上下文 ② 用于判定「这一轮小爱答没答上来」
                         setNativeAnswer(`${msg.data.account_id}_${msg.data.device_id}`, xiaoaiAnswer);
                         pushDebugLog(`🗨️ 小爱原生回答: ${xiaoaiAnswer.trim().slice(0, 80)}`);
                     } else {
-                        // 本轮没有回答 → 必须清空，否则补位模式会拿上一轮的回答当成本轮判定依据
                         setNativeAnswer(`${msg.data.account_id}_${msg.data.device_id}`, '');
                     }
 
-                    // 🌟 兼容新版 MIoT 插件扁平化结构 (直接读取 query 字段)
                     let fullText = msg.data.query;
-
-                    // 🌟 兼容旧版深层嵌套结构 (防错兜底)
                     if (!fullText && msg.data.message?.response?.answer) {
                         const answers = msg.data.message.response.answer;
                         if (answers.length > 0) fullText = answers[0].question;
@@ -1575,14 +1351,9 @@ async function connectWebSocket() {
 
                     if (fullText && typeof fullText === 'string') {
                         const trimmedText = fullText.trim();
-
-                        // 🌟 调用全新 NLP 引擎解析指令
                         const parsed = parseVoiceCommand(trimmedText);
 
                         if (parsed) {
-                            // 🌟 允许执行的两种情形：
-                            //   一、有关键词（常规搜歌）
-                            //   二、该口令本身不需要关键词（固定关键词 / 专家模式纯指令调用）
                             if (parsed.keyword || parsed.keywordOptional) {
                                 const platDesc = parsed.platform ? ` 平台词: [${PLAT_MAP[parsed.platform] || parsed.platform}]` : '';
                                 if (parsed.keyword) {
@@ -1590,12 +1361,11 @@ async function connectWebSocket() {
                                 } else {
                                     pushDebugLog(`🎯 命中口令词: [${parsed.matchedWord}]，该指令无需后续关键词，直接执行${platDesc}`);
                                 }
-                                // 🌟 问答接管不播前置提示音：避免与后续 TTS 抢播放通道
+
                                 if (parsed.engine !== 'qa') {
                                     playHitSound(msg.data.account_id, msg.data.device_id);
                                 }
 
-                                // 传入解析好的参数
                                 handleVoiceCommand(parsed.type, parsed.engine, parsed.node, parsed.keyword, msg.data.account_id, msg.data.device_id, parsed.quality, parsed.strategy, parsed.platform, parsed.shuffleFlag, parsed.limit, parsed.expertCfg)
                                     .catch(async () => {
                                         await playFailedSound(msg.data.account_id, msg.data.device_id);
@@ -1604,17 +1374,14 @@ async function connectWebSocket() {
                                         pushDebugLog('========================================');
                                     });
                             } else {
-                                // 🌟 新增：空指令拦截流程 (只听到口令，没有后续内容)
                                 pushDebugLog(`⚠️ 拦截到空指令：只听到口令[${parsed.matchedWord}]，无后续关键词。`);
                                 pushDebugLog('========================================');
 
-                                // 🔇 独立开关关闭时，只记日志不出声
                                 if (cachedGlobalSettings.emptyCmdTTS === 'off') {
                                     pushDebugLog(`🔇 空指令语音提示已关闭，本次静默处理`);
                                     return;
                                 }
 
-                                // 启动一个异步闭包发送 TTS 语音，不阻塞 WebSocket 主线程
                                 (async () => {
                                     try {
                                         const hostUrl = await songloft.plugin.getHostUrl();
@@ -1638,18 +1405,15 @@ async function connectWebSocket() {
                                 })();
                             }
                         } else if (xiaoaiAnswer) {
-                            // ⚪ 没命中任何口令 —— 以前这里一声不吭，用户只看到"模型没被调用"，
-                            //    完全猜不出原因。小爱有回答时才记（那种情况用户才会关心）。
                             const ans = String(xiaoaiAnswer).trim();
                             pushDebugLog(`⚪ 未命中任何口令（不接管）: "${trimmedText.slice(0, 40)}" ｜ 小爱答: ${ans.slice(0, 24)}`);
                             tryFreeFallback(trimmedText, msg.data.account_id, msg.data.device_id);
                         }
                     } else if (xiaoaiAnswer) {
-                        // 这一帧只有回答、没有指令文本 → 无法路由，但必须说清楚，否则日志看起来像"卡住了"
                         pushDebugLog(`⚠️ 收到原生回答但本帧没有指令文本，无法路由: ${String(xiaoaiAnswer).trim().slice(0, 40)}`);
                     }
                 }
-            } catch (e) { }
+            } catch (e) {}
         };
 
         wsClient.onclose = () => {
@@ -1657,9 +1421,7 @@ async function connectWebSocket() {
             scheduleReconnect();
         };
 
-        wsClient.onerror = () => {
-        };
-
+        wsClient.onerror = () => {};
     } catch (e) {
         pushDebugLog(`❌ 建立 WebSocket 连接异常: ${e}`);
         scheduleReconnect();
@@ -1698,9 +1460,8 @@ router.get('/store', async (req) => {
 
 router.post('/store', async (req) => {
     try {
-        const body = req.body ? JSON.parse(typeof req.body === 'string' ? req.body : String.fromCharCode.apply(null, Array.from(req.body as Uint8Array))) : {};
-        const key = body.key;
-        const value = body.value;
+        const body = parseRequestBody(req);
+        const { key, value } = body;
         if (!key) return jsonResponse({ error: "Missing key" }, 400);
 
         await safeStorageSet(key, value);
@@ -1709,32 +1470,26 @@ router.post('/store', async (req) => {
             await updateGlobalSettingsCache();
         }
 
-        if (key === 'xiaoai_dav_configs' || key === 'xiaoai_lx_configs' || key === 'xiaoai_mf_configs' || key === 'xiaoai_expert_configs' || key === 'xiaoai_qa_config') rebuildVoiceRoutes();
+        if (key === 'xiaoai_dav_configs' || key === 'xiaoai_lx_configs' || key === 'xiaoai_mf_configs' || key === 'xiaoai_expert_configs' || key === 'xiaoai_qa_config') {
+            rebuildVoiceRoutes();
+        }
 
-        let syncKey = key;
-        if (key === 'webdav_config') syncKey = 'iwebplayer.webdav';
-
+        const syncKey = key === 'webdav_config' ? 'iwebplayer.webdav' : key;
         if (key === 'webdav_config' || key === 'xiaoai_dav_configs' || key === 'xiaoai_lx_configs' || key === 'xiaoai_mf_configs' || key === 'lxmusic_source_urls' || key.startsWith('webdav_lib_')) {
-            songloft.comm.send(TWIN_PLUGIN_ID, "sync_webdav_data", { type: 'config', key: syncKey, value: value }).catch(()=>{});
+            songloft.comm.send(TWIN_PLUGIN_ID, "sync_webdav_data", { type: 'config', key: syncKey, value }).catch(() => {});
         }
         return jsonResponse({ ret: "OK" });
     } catch (e) { return jsonResponse({ error: String(e) }, 500); }
 });
 
-// 真正的物理删除接口 (供前端调用)
 router.delete('/store', async (req) => {
     try {
-        // 🌟 修复 1：使用官方内置的 parseQuery，避免变成 [object Object]
         const q = parseQuery(req.query);
         const key = q.key as string;
-
         if (!key) return jsonResponse({ error: "Missing key" }, 400);
 
-        // 执行物理删除
         await songloft.storage.delete(key);
-
-        // 删除成功后，广播告诉 iWebPlayer 也执行删除
-        songloft.comm.send(TWIN_PLUGIN_ID, "sync_webdav_data", { type: 'delete', key: key }).catch(()=>{});
+        songloft.comm.send(TWIN_PLUGIN_ID, "sync_webdav_data", { type: 'delete', key }).catch(() => {});
 
         return jsonResponse({ ret: "OK" });
     } catch (error) {
@@ -1742,11 +1497,10 @@ router.delete('/store', async (req) => {
     }
 });
 
-// 🧠 问答接管：拉取可用模型列表（前端「获取模型」按钮调用，不落盘）
-// 由 chat/completions 地址推导 /models，省得用户手敲模型名。
+// 🧠 问答接管：拉取可用模型列表
 router.post('/qa/models', async (req) => {
     try {
-        const body = req.body ? JSON.parse(typeof req.body === 'string' ? req.body : String.fromCharCode.apply(null, Array.from(req.body as Uint8Array))) : {};
+        const body = parseRequestBody(req);
         const r = await fetchModelList(String(body.apiUrl || ''), String(body.apiKey || ''), pushDebugLog);
         return jsonResponse(r);
     } catch (e) {
@@ -1754,23 +1508,20 @@ router.post('/qa/models', async (req) => {
     }
 });
 
-// 🧠 问答接管：连通性自检（前端“测试连接”按钮调用，不落盘、不影响线上配置）
+// 🧠 问答接管：连通性自检
 router.post('/qa/test', async (req) => {
     try {
-        const body = req.body ? JSON.parse(typeof req.body === 'string' ? req.body : String.fromCharCode.apply(null, Array.from(req.body as Uint8Array))) : {};
+        const body = parseRequestBody(req);
         const question = String(body.question || '你好，用一句话打个招呼');
-
         const logs: string[] = [];
         const answer = await askLlm(body, question, (m) => { logs.push(m); pushDebugLog(m); });
-
         return jsonResponse({ ok: !!answer, answer: answer || '', logs });
     } catch (e) {
         return jsonResponse({ ok: false, error: String(e), logs: [] }, 500);
     }
 });
 
-// 🧠 问答接管：把后端的默认词表与默认值下发给前端（预填表单 / 「恢复默认」按钮用）
-//    放在后端是为了只有一份事实来源，避免前端再抄一份导致两边漂移。
+// 🧠 问答接管：获取默认词表与默认值
 router.get('/qa/defaults', async () => {
     return jsonResponse({
         ok: true,
@@ -1779,11 +1530,10 @@ router.get('/qa/defaults', async () => {
     });
 });
 
-// 🧠 问答接管：试判一句「小爱的原生回答」算不算答上来了（不落盘、不调大模型）
-// 用途：在真机上拿真实回答调特征词表 —— 不用每次都对着音箱喊一遍。
+// 🧠 问答接管：试判原生回答
 router.post('/qa/judge', async (req) => {
     try {
-        const body = req.body ? JSON.parse(typeof req.body === 'string' ? req.body : String.fromCharCode.apply(null, Array.from(req.body as Uint8Array))) : {};
+        const body = parseRequestBody(req);
         const v = judgeNativeAnswer(String(body.answer || ''), body.patterns);
         return jsonResponse({ ok: true, ...v });
     } catch (e) {

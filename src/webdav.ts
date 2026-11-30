@@ -1,6 +1,7 @@
 // src/webdav.ts
 import { jsonResponse } from '@songloft/plugin-sdk';
 import type { HTTPRequest } from '@songloft/plugin-sdk';
+import { compareZhCN } from './pinyin';
 
 let currentScanVersion = 0;
 let scanStatus = 'idle'; // 'idle' | 'scanning' | 'completed' | 'failed'
@@ -10,13 +11,12 @@ let daemonStarted = false; // 守护进程是否已启动
 let isWebDavScanning = false; // 软锁防并发
 
 const AUDIO_EXTS = ['.mp3', '.flac', '.wav', '.m4a', '.aac', '.ogg', '.ape', '.wma', '.alac'];
+const TWIN_PLUGIN_ID = 'iwebplayer';
 
 function isAudioFile(filename: string): boolean {
     const lower = filename.toLowerCase();
     return AUDIO_EXTS.some(ext => lower.endsWith(ext));
 }
-
-const TWIN_PLUGIN_ID = 'iwebplayer';
 
 // 安全读写库助手
 async function safeStorageSet(key: string, val: string) {
@@ -36,8 +36,8 @@ async function safeStorageGet(key: string) {
     return null;
 }
 
-// 🌟 UTF-8 请求体安全解析器（防止中文节点名与文件夹名乱码）
-function parseRequestBody(req: HTTPRequest): any {
+// 🌟 UTF-8 请求体安全解析器（导出供 main.ts 共用，防止中文乱码）
+export function parseRequestBody(req: HTTPRequest): any {
     if (!req.body) return {};
     try {
         if (typeof req.body === 'string') return JSON.parse(req.body);
@@ -75,8 +75,32 @@ function getFormattedTime(): string {
     return `${yyyy}-${MM}-${dd} ${HH}:${mm}:${ss}`;
 }
 
-// 🌟 WebDAV 文件夹歌曲通用排序器 (与 iWebPlayer 保持完全一致)
-function sortDavSongs(songs: any[], rule?: { type?: string; order?: string }) {
+// 🌟 同步更新节点扫库时间戳并广播给 iWebPlayer（手动/定时扫描共用）
+async function syncScanTime(davId: string) {
+    try {
+        const configStr = await safeStorageGet('webdav_config');
+        let config: any = { settings: {}, roots: {} };
+        if (configStr) {
+            try {
+                const parsed = typeof configStr === 'string' ? JSON.parse(configStr) : configStr;
+                if (parsed && parsed.settings) config.settings = parsed.settings;
+                if (parsed && parsed.roots) config.roots = parsed.roots;
+            } catch (e) {}
+        }
+        config.settings[`last_scan_time_${davId}`] = Date.now().toString();
+        const updatedConfigStr = JSON.stringify(config);
+
+        await safeStorageSet('webdav_config', updatedConfigStr);
+        await songloft.comm.send(TWIN_PLUGIN_ID, "sync_webdav_data", {
+            type: 'config',
+            key: 'iwebplayer.webdav',
+            value: updatedConfigStr
+        });
+    } catch (e) {}
+}
+
+// 🌟 WebDAV 文件夹歌曲通用排序器（基于独立中文拼音比较器）
+export function sortDavSongs(songs: any[], rule?: { type?: string; order?: string }) {
     if (!Array.isArray(songs) || songs.length <= 1 || !rule || !rule.type || rule.type === 'random') return;
     const { type, order = 'asc' } = rule;
 
@@ -89,10 +113,6 @@ function sortDavSongs(songs: any[], rule?: { type?: string; order?: string }) {
         const str = String(idVal).trim();
         if (!str || str.startsWith('dav_temp_')) return '';
         return str.split('/').pop() || '';
-    };
-    const compareStr = (a: string, b: string): number => {
-        try { return a.localeCompare(b, 'zh-CN'); }
-        catch (e) { return a.localeCompare(b); }
     };
 
     songs.sort((a, b) => {
@@ -115,8 +135,53 @@ function sortDavSongs(songs: any[], rule?: { type?: string; order?: string }) {
         if (valA && !valB) return -1;
         if (!valA && !valB) return 0;
 
-        return order === 'asc' ? compareStr(valA, valB) : compareStr(valB, valA);
+        return order === 'asc' ? compareZhCN(valA, valB) : compareZhCN(valB, valA);
     });
+}
+
+// 🌟 公共助手：解析默认节点并加载本地曲库（搜歌与搜歌单共用）
+export async function loadWebDavLib(
+    nodeName: string,
+    logFn: (msg: string) => void
+): Promise<{ realNode: string; libData: any; library: Record<string, any[]> } | null> {
+    let realNode = nodeName;
+    if (nodeName === 'default') {
+        try {
+            const cfgRaw = await safeStorageGet('webdav_config');
+            if (cfgRaw) {
+                const cfg = typeof cfgRaw === 'string' ? JSON.parse(cfgRaw) : cfgRaw;
+                realNode = cfg?.settings?.default_server || '';
+                if (!realNode && cfg?.roots) {
+                    const availableNodes = Object.keys(cfg.roots);
+                    if (availableNodes.length > 0) {
+                        realNode = availableNodes[0];
+                        logFn(`💡 自动将节点降级为首个可用节点: [${realNode}]`);
+                    }
+                }
+            }
+        } catch (e) { realNode = ''; }
+    }
+
+    if (!realNode) {
+        logFn('❌ 未找到有效的 WebDAV 节点，熔断');
+        return null;
+    }
+
+    const libRaw = await safeStorageGet(`webdav_lib_${realNode}`);
+    if (!libRaw) {
+        logFn(`⚠️ WebDAV 节点 [${realNode}] 尚未建立曲库索引，请前往面板点击【建立全库索引】！`);
+        return null;
+    }
+
+    const libData = typeof libRaw === 'string' ? JSON.parse(libRaw) : libRaw;
+    const library = libData.library || {};
+
+    if (Object.keys(library).length === 0) {
+        logFn(`⚠️ WebDAV 节点 [${realNode}] 曲库数据为空，请前往面板检查路径并重新扫描！`);
+        return null;
+    }
+
+    return { realNode, libData, library };
 }
 
 // 🌐 异步递归扫描核心 (手动与自动共用)
@@ -146,7 +211,7 @@ async function runScanTask(version: number, hostUrl: string, token: string, davI
             const apiUrl = `${hostUrl}/api/v1/jsplugin/dav/lists/${encodeURIComponent(davId)}/items?path=${encodeURIComponent(currentPath)}`;
 
             try {
-                const res = await fetch(apiUrl, { headers: { 'Authorization': `Bearer ${token}` }});
+                const res = await fetch(apiUrl, { headers: { 'Authorization': `Bearer ${token}` } });
                 if (!res.ok) continue;
 
                 const items = await res.json();
@@ -155,17 +220,14 @@ async function runScanTask(version: number, hostUrl: string, token: string, davI
                 const audioItems = [];
 
                 for (const item of items) {
-                    // 🌟 智能兜底：如果 name 为空，就强行从 id（完整路径）中提取最后一段作为真实名字
                     const itemName = item.name || (item.id ? item.id.split('/').filter(Boolean).pop() : '') || '未知项';
 
                     if (item.type === 'directory') {
-                        // 🌟 优先直接使用 id 作为下一次请求的绝对路径，如果没有 id 再自己拼接
                         const nextPath = item.id || (currentPath === '/' ? '/' + itemName : `${currentPath}/${itemName}`);
                         queue.push(nextPath);
                     } else if (item.type === 'file' && isAudioFile(itemName)) {
                         audioItems.push({
                             id: item.id || `dav_temp_${Date.now()}_${Math.random()}`,
-                            // 🌟 强制使用提取出来的 itemName 作为歌曲标题，并剥离后缀
                             title: itemName.replace(/\.[^/.]+$/, ""),
                             artist: "未知歌手",
                             album: "",
@@ -181,7 +243,7 @@ async function runScanTask(version: number, hostUrl: string, token: string, davI
                 }
 
                 if (audioItems.length > 0) {
-                    let plName = currentPath === '/' ? '根目录' : currentPath.split('/').pop() || '未知文件夹';
+                    const plName = currentPath === '/' ? '根目录' : currentPath.split('/').pop() || '未知文件夹';
                     // 🌟 2. 若该文件夹有历史排序记录，当场按记录排好序
                     if (savedSorts[plName]) {
                         sortDavSongs(audioItems, savedSorts[plName]);
@@ -205,7 +267,9 @@ async function runScanTask(version: number, hostUrl: string, token: string, davI
                     await safeStorageSet(`webdav_lib_${davId}`, JSON.stringify(partialLib));
                     lastWriteTime = Date.now();
                 }
-            } catch (err) { songloft.log.error(`[WebDAV] 扫描出错 ${currentPath}: ` + String(err)); }
+            } catch (err) {
+                songloft.log.error(`[WebDAV] 扫描出错 ${currentPath}: ` + String(err));
+            }
         }
 
         // ==========================================
@@ -217,10 +281,7 @@ async function runScanTask(version: number, hostUrl: string, token: string, davI
             const cleanedSorts: Record<string, { type: string; order: string }> = {};
 
             for (const folder of folders) {
-                if (savedSorts[folder]) {
-                    cleanedSorts[folder] = savedSorts[folder];
-                    sortDavSongs(resultLibrary[folder], cleanedSorts[folder]);
-                }
+                if (savedSorts[folder]) cleanedSorts[folder] = savedSorts[folder];
                 totalSongs += resultLibrary[folder].length;
             }
 
@@ -233,12 +294,9 @@ async function runScanTask(version: number, hostUrl: string, token: string, davI
             };
 
             const libraryJson = JSON.stringify(compositeLib);
-
-            // 1. 本地落盘保存
             await safeStorageSet(`webdav_lib_${davId}`, libraryJson);
 
             try {
-                // 2. 发送独立曲库更新给 iWebPlayer
                 await songloft.comm.send(TWIN_PLUGIN_ID, "sync_webdav_data", {
                     type: 'config',
                     key: `webdav_lib_${davId}`,
@@ -255,7 +313,7 @@ async function runScanTask(version: number, hostUrl: string, token: string, davI
 }
 
 // ==========================================
-// 🤖 极简版：静默后台定时扫描引擎 (附着于 webdav_config)
+// 🤖 静默后台定时扫描引擎 (附着于 webdav_config)
 // ==========================================
 async function checkAutoScanDaemon() {
     if (isWebDavScanning || scanStatus === 'scanning') return;
@@ -270,7 +328,6 @@ async function checkAutoScanDaemon() {
         const servers = await res.json();
         if (!Array.isArray(servers)) return;
 
-        // 统一读取整块大配置
         const configStr = await safeStorageGet('webdav_config');
         let config: any = { settings: {}, roots: {} };
         if (configStr) {
@@ -278,64 +335,38 @@ async function checkAutoScanDaemon() {
         }
         if (!config.settings) config.settings = {};
 
-        let isConfigChanged = false; // 标记是否需要保存
-
         for (const srv of servers) {
             if (isWebDavScanning) break;
             const davId = srv.name;
 
-            const intervalStr = config.settings[`auto_scan_interval_${davId}`] || '0';
-            const intervalHours = parseInt(intervalStr, 10);
-
+            const intervalHours = parseInt(config.settings[`auto_scan_interval_${davId}`] || '0', 10);
             if (intervalHours > 0) {
-                // 直接从 settings 里读取起跑时间
-                const lastScanStr = config.settings[`last_scan_time_${davId}`] || '0';
-                let lastScanMs = parseInt(String(lastScanStr), 10);
-
-                const now = Date.now();
+                const lastScanMs = parseInt(String(config.settings[`last_scan_time_${davId}`] || '0'), 10);
                 const targetIntervalMs = intervalHours * 60 * 60 * 1000;
 
-                if (now - lastScanMs >= targetIntervalMs) {
+                if (Date.now() - lastScanMs >= targetIntervalMs) {
                     songloft.log.info(`[WebDAV] 触发自动静默扫描: [${davId}]`);
-
-                    // 1. 更新大 JSON 里的时间戳，并打上变动标记
-                    config.settings[`last_scan_time_${davId}`] = now.toString();
-                    isConfigChanged = true;
+                    await syncScanTime(davId);
 
                     const rootPath = (config.roots && config.roots[davId]) ? config.roots[davId] : '/';
-
                     isWebDavScanning = true;
                     scanStatus = 'scanning';
                     currentScanVersion++;
                     activeDavId = davId;
                     scannedFoldersCount = 0;
 
-                    // 异步调用底层扫库
                     runScanTask(currentScanVersion, hostUrl, token, davId, rootPath).finally(() => {
                         isWebDavScanning = false;
                     });
                 }
             }
         }
-
-        // 🌟 软锁保存与广播
-        if (isConfigChanged) {
-            const updatedConfigStr = JSON.stringify(config);
-            await safeStorageSet('webdav_config', updatedConfigStr);
-            try {
-                await songloft.comm.send(TWIN_PLUGIN_ID, "sync_webdav_data", {
-                    type: 'config',
-                    key: 'iwebplayer.webdav',
-                    value: updatedConfigStr
-                });
-            } catch(e) {}
-        }
     } catch (e) {
         songloft.log.error('[WebDAV] 定时扫描守护进程异常: ' + String(e));
     }
 }
 
-// 暴露守护进程的启动器（供 main.ts 的 onInit 中调用）
+// 暴露守护进程的启动器
 export function startWebDavAutoScanDaemon() {
     setTimeout(() => {
         checkAutoScanDaemon().catch(() => {});
@@ -350,41 +381,10 @@ export function startWebDavAutoScanDaemon() {
 // ==========================================
 export async function searchWebDavSongs(nodeName: string, keyword: string, logFn: (msg: string) => void): Promise<any[] | null> {
     try {
-        let realNode = nodeName;
-        if (nodeName === 'default') {
-            try {
-                const cfgRaw = await safeStorageGet('webdav_config');
-                if (cfgRaw) {
-                    const cfg = typeof cfgRaw === 'string' ? JSON.parse(cfgRaw) : cfgRaw;
-                    realNode = cfg?.settings?.default_server || '';
-                    if (!realNode && cfg?.roots) {
-                        const availableNodes = Object.keys(cfg.roots);
-                        if (availableNodes.length > 0) realNode = availableNodes[0];
-                    }
-                }
-            } catch (e) { realNode = ''; }
-        }
+        const loaded = await loadWebDavLib(nodeName, logFn);
+        if (!loaded) return null;
 
-        if (!realNode) {
-            logFn('❌ 无法搜索：未找到有效的 WebDAV 节点');
-            return null;
-        }
-
-        const libRaw = await safeStorageGet(`webdav_lib_${realNode}`);
-
-        if (!libRaw) {
-            logFn(`⚠️ WebDAV 节点 [${realNode}] 尚未建立曲库索引，请前往面板点击【建立全库索引】！`);
-            return null;
-        }
-
-        const libData = typeof libRaw === 'string' ? JSON.parse(libRaw) : libRaw;
-        const library = libData.library || {};
-
-        if (Object.keys(library).length === 0) {
-            logFn(`⚠️ WebDAV 节点 [${realNode}] 曲库数据为空，请前往面板检查路径并重新扫描！`);
-            return null;
-        }
-
+        const { realNode, library } = loaded;
         const matchedSongs: any[] = [];
         const lowerKeyword = keyword.toLowerCase();
 
@@ -413,7 +413,6 @@ export async function searchWebDavSongs(nodeName: string, keyword: string, logFn
 
 // 🔌 挂载路由与守护进程启动
 export function setupWebDAVRoutes(router: any) {
-    // 启动守护进程 (单例锁)
     if (!daemonStarted) {
         daemonStarted = true;
         startWebDavAutoScanDaemon();
@@ -422,8 +421,7 @@ export function setupWebDAVRoutes(router: any) {
 
     router.post('/dav/scan', async (req: HTTPRequest) => {
         const data = parseRequestBody(req);
-        const davId = data.davId;
-        const rootPath = data.rootPath;
+        const { davId, rootPath } = data;
         if (!davId || !rootPath) return jsonResponse({ error: "Missing parameters" }, 400);
 
         const hostUrl = await songloft.plugin.getHostUrl();
@@ -435,29 +433,7 @@ export function setupWebDAVRoutes(router: any) {
         isWebDavScanning = true;
         scannedFoldersCount = 0;
 
-        // ====== 🌟 手动扫库同步更新 last_scan_time 并广播给 iWebPlayer ======
-        try {
-            const now = Date.now();
-            const configStr = await safeStorageGet('webdav_config');
-            let config: any = { settings: {}, roots: {} };
-            if (configStr) {
-                try {
-                    const parsed = typeof configStr === 'string' ? JSON.parse(configStr) : configStr;
-                    if (parsed && parsed.settings) config.settings = parsed.settings;
-                    if (parsed && parsed.roots) config.roots = parsed.roots;
-                } catch (e) {}
-            }
-            config.settings[`last_scan_time_${davId}`] = now.toString();
-            const updatedConfigStr = JSON.stringify(config);
-
-            await safeStorageSet('webdav_config', updatedConfigStr);
-            await songloft.comm.send(TWIN_PLUGIN_ID, "sync_webdav_data", {
-                type: 'config',
-                key: 'iwebplayer.webdav',
-                value: updatedConfigStr
-            });
-        } catch (e) {}
-        // ================================================================
+        await syncScanTime(davId);
 
         runScanTask(currentScanVersion, hostUrl, token, davId, rootPath)
             .catch(() => {})
@@ -466,7 +442,7 @@ export function setupWebDAVRoutes(router: any) {
         return jsonResponse({ status: "scanning", version: currentScanVersion });
     });
 
-    router.get('/dav/status', async (req: HTTPRequest) => {
+    router.get('/dav/status', async () => {
         return jsonResponse({ status: scanStatus, scanned_folders: scannedFoldersCount, davId: activeDavId });
     });
 
